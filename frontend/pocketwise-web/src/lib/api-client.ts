@@ -2,6 +2,11 @@
 // (which hold the httpOnly cookie tokens), not the backend directly.
 
 import type { ApiResponse } from "@/types/api.types";
+import {
+  clearFallbackRefreshToken,
+  refreshClientSession,
+  setFallbackRefreshToken,
+} from "@/lib/auth-refresh";
 
 export class ApiError extends Error {
   code: string;
@@ -23,46 +28,25 @@ export class ApiError extends Error {
 }
 
 let isRedirecting = false;
-let clientRefreshPromise: Promise<boolean> | null = null;
 
-async function attemptClientRefresh(): Promise<boolean> {
-  if (clientRefreshPromise) return clientRefreshPromise;
+function syncRotatedRefreshHeader(res: Response): void {
+  if (typeof window === "undefined") return;
+  const rotatedRefresh = res.headers.get("x-pw-refresh-token");
+  if (rotatedRefresh) {
+    setFallbackRefreshToken(rotatedRefresh);
+  }
+}
 
-  clientRefreshPromise = (async () => {
-    try {
-      const fallback = typeof window !== "undefined" ? localStorage.getItem("pw_fallback_refresh") : null;
-      const res = await fetch("/api/auth/token?refresh=true", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        credentials: "include",
-        cache: "no-store",
-        body: JSON.stringify({ refreshToken: fallback ?? undefined }),
-      });
-      if (!res.ok) {
-        if (typeof window !== "undefined") {
-          try {
-            localStorage.removeItem("pw_fallback_refresh");
-          } catch {}
-        }
-        return false;
-      }
-      const data = await res.json();
-      if (data?.refreshToken && typeof window !== "undefined") {
-        try {
-          localStorage.setItem("pw_fallback_refresh", data.refreshToken);
-        } catch {}
-      }
-      return Boolean(data?.accessToken);
-    } catch {
-      return false;
-    } finally {
-      setTimeout(() => {
-        clientRefreshPromise = null;
-      }, 3000);
-    }
-  })();
-
-  return clientRefreshPromise;
+function isPublicAuthPath(pathname: string): boolean {
+  return (
+    pathname.startsWith("/login") ||
+    pathname.startsWith("/register") ||
+    pathname.startsWith("/forgot-password") ||
+    pathname.startsWith("/reset-password") ||
+    pathname.startsWith("/terms") ||
+    pathname.startsWith("/privacy-policy") ||
+    pathname.startsWith("/verify-email")
+  );
 }
 
 export interface ApiRequestOptions extends RequestInit {
@@ -81,7 +65,7 @@ async function request<T>(
     headers["Content-Type"] = "application/json";
   }
 
-  // Generous timeout for Render free tier (120s for file uploads, 60s for normal API calls)
+  // Generous timeout for cold starts & OCR uploads (120s for file uploads, 60s for normal API calls)
   const defaultTimeout = isFormData ? 120_000 : 60_000;
   const timeoutMs = options.timeoutMs ?? defaultTimeout;
 
@@ -112,19 +96,13 @@ async function request<T>(
     clearTimeout(timer);
   }
 
-  if (typeof window !== "undefined") {
-    const rotatedRefresh = res.headers.get("x-pw-refresh-token");
-    if (rotatedRefresh) {
-      try {
-        localStorage.setItem("pw_fallback_refresh", rotatedRefresh);
-      } catch {}
-    }
-  }
+  syncRotatedRefreshHeader(res);
 
-  // If 401 and not an auth route itself, try one token refresh and retry
+  // If 401 and not an auth route itself, try one coordinated token refresh and retry
+  let refreshTransientFailed = false;
   if (res.status === 401 && !path.startsWith("/api/auth/")) {
-    const refreshed = await attemptClientRefresh();
-    if (refreshed) {
+    const refreshResult = await refreshClientSession({ forceRefresh: true });
+    if (refreshResult.status === "ok") {
       const retryController = new AbortController();
       const retryTimer = setTimeout(() => retryController.abort(), timeoutMs);
       try {
@@ -135,10 +113,22 @@ async function request<T>(
           cache: "no-store",
           signal: options.signal ?? retryController.signal,
         });
+        syncRotatedRefreshHeader(res);
       } finally {
         clearTimeout(retryTimer);
       }
+    } else if (refreshResult.status === "transient_error") {
+      // Do NOT clear fallback refresh token or kick user to /login on flaky network / 503!
+      refreshTransientFailed = true;
     }
+  }
+
+  if (refreshTransientFailed) {
+    throw new ApiError(
+      "SERVICE_UNAVAILABLE",
+      "ไม่สามารถเชื่อมต่อเซิร์ฟเวอร์เพื่อยืนยันเซสชันได้ชั่วคราว กรุณาลองใหม่อีกครั้ง",
+      503,
+    );
   }
 
   let json: ApiResponse<T> | null = null;
@@ -153,22 +143,14 @@ async function request<T>(
       res.status === 401 &&
       typeof window !== "undefined" &&
       !isRedirecting &&
-      !window.location.pathname.startsWith("/login") &&
-      !window.location.pathname.startsWith("/register") &&
-      !window.location.pathname.startsWith("/forgot-password") &&
-      !window.location.pathname.startsWith("/reset-password") &&
-      !window.location.pathname.startsWith("/terms") &&
-      !window.location.pathname.startsWith("/privacy-policy") &&
-      !window.location.pathname.startsWith("/verify-email")
+      !isPublicAuthPath(window.location.pathname)
     ) {
       isRedirecting = true;
-      try {
-        localStorage.removeItem("pw_fallback_refresh");
-      } catch {}
+      clearFallbackRefreshToken();
       window.location.href = `/login?from=${encodeURIComponent(window.location.pathname)}`;
     }
 
-        const isMaintenance =
+    const isMaintenance =
       res.status === 503 &&
       ((json as any)?.errorCode === "MAINTENANCE_MODE" || (json as any)?.error?.code === "MAINTENANCE_MODE");
 

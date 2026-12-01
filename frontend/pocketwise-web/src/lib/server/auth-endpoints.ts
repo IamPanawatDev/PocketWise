@@ -163,58 +163,75 @@ export async function callAuthEndpoint(
   };
 }
 
-const inFlightRefreshes = new Map<string, Promise<AuthTokens | null>>();
+export type RefreshTokenResult =
+  | { status: "ok"; tokens: AuthTokens }
+  | { status: "unauthorized" }
+  | { status: "transient_error" };
 
-export async function refreshAuthTokens(
+const inFlightRefreshes = new Map<string, Promise<RefreshTokenResult>>();
+
+export async function refreshAuthTokensDetailed(
   refreshToken: string,
-): Promise<AuthTokens | null> {
-  const existing = inFlightRefreshes.get(refreshToken);
+  clientInfo?: { userAgent?: string; ip?: string },
+): Promise<RefreshTokenResult> {
+  const trimmed = refreshToken.trim();
+  if (!trimmed) {
+    return { status: "unauthorized" };
+  }
+
+  const existing = inFlightRefreshes.get(trimmed);
   if (existing) {
     return existing;
   }
 
-  const promise = (async () => {
+  const promise: Promise<RefreshTokenResult> = (async () => {
+    let outcome: RefreshTokenResult = { status: "transient_error" };
     try {
-      const result = await authService.refresh(refreshToken);
-      return {
-        accessToken: result.accessToken,
-        accessTokenExpiresAt: result.accessTokenExpiresAt.toISOString(),
-        refreshToken: result.refreshToken,
-        refreshTokenExpiresAt: result.refreshTokenExpiresAt.toISOString(),
+      const result = await authService.refresh(
+        trimmed,
+        clientInfo?.ip,
+        clientInfo?.userAgent,
+      );
+      outcome = {
+        status: "ok",
+        tokens: {
+          accessToken: result.accessToken,
+          accessTokenExpiresAt: result.accessTokenExpiresAt.toISOString(),
+          refreshToken: result.refreshToken,
+          refreshTokenExpiresAt: result.refreshTokenExpiresAt.toISOString(),
+        },
       };
+      return outcome;
     } catch (err) {
-      console.warn("[refreshAuthTokens] Failed via local authService:", err);
-      // Optional fallback to fetch if local fails
-      try {
-        const res = await fetch(`${API_BASE_URL}/api/v1/auth/refresh`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ refreshToken }),
-          cache: "no-store",
-        });
-
-        if (!res.ok) return null;
-
-        const json = (await res.json()) as {
-          success?: boolean;
-          data?: AuthTokens;
-        };
-
-        if (!json.success || !json.data) return null;
-        return json.data;
-      } catch {
-        return null;
+      if (err instanceof AppError && (err.statusCode === 401 || err.statusCode === 403)) {
+        outcome = { status: "unauthorized" };
+        return outcome;
       }
+      console.error("[refreshAuthTokens] Transient error during refresh:", err);
+      outcome = { status: "transient_error" };
+      return outcome;
     } finally {
-      // Keep cached for 5 seconds to gracefully deduplicate concurrent bursts of requests
-      setTimeout(() => {
-        inFlightRefreshes.delete(refreshToken);
-      }, 5000);
+      if (outcome.status === "ok") {
+        // Keep successful result briefly to deduplicate concurrent bursts on the same instance
+        setTimeout(() => {
+          inFlightRefreshes.delete(trimmed);
+        }, 5000);
+      } else {
+        inFlightRefreshes.delete(trimmed);
+      }
     }
   })();
 
-  inFlightRefreshes.set(refreshToken, promise);
+  inFlightRefreshes.set(trimmed, promise);
   return promise;
+}
+
+export async function refreshAuthTokens(
+  refreshToken: string,
+  clientInfo?: { userAgent?: string; ip?: string },
+): Promise<AuthTokens | null> {
+  const result = await refreshAuthTokensDetailed(refreshToken, clientInfo);
+  return result.status === "ok" ? result.tokens : null;
 }
 
 export function setAuthCookiesFromData(

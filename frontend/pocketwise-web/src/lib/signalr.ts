@@ -1,3 +1,5 @@
+import { refreshClientSession } from "@/lib/auth-refresh";
+
 /**
  * Real-time Notification Client Adapter
  * Seamlessly connects to Next.js Server-Sent Events (SSE) while preserving
@@ -133,32 +135,8 @@ class SseConnectionAdapter implements ISignalRConnection {
   }
 
   private async fetchAccessToken(): Promise<string> {
-    try {
-      const fallback =
-        typeof window !== "undefined"
-          ? localStorage.getItem("pw_fallback_refresh")
-          : null;
-      const res = await fetch("/api/auth/token", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        credentials: "include",
-        cache: "no-store",
-        body: JSON.stringify({ refreshToken: fallback }),
-      });
-      if (!res.ok) return "";
-      const data = (await res.json()) as {
-        accessToken: string | null;
-        refreshToken?: string | null;
-      };
-      if (data?.refreshToken && typeof window !== "undefined") {
-        try {
-          localStorage.setItem("pw_fallback_refresh", data.refreshToken);
-        } catch {}
-      }
-      return data.accessToken ?? "";
-    } catch {
-      return "";
-    }
+    const result = await refreshClientSession({ forceRefresh: false });
+    return result.status === "ok" ? result.accessToken : "";
   }
 }
 

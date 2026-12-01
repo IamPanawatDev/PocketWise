@@ -2,6 +2,12 @@
 
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { apiClient } from "@/lib/api-client";
+import {
+  clearFallbackRefreshToken,
+  clearRestoreGuard,
+  getFallbackRefreshToken,
+  setFallbackRefreshToken,
+} from "@/lib/auth-refresh";
 import type { LoginRequest, RegisterRequest, UserProfileResponse } from "@/types/auth.types";
 
 interface AuthResponsePayload {
@@ -15,11 +21,10 @@ export function useLogin() {
     mutationFn: (body: LoginRequest) =>
       apiClient.post<AuthResponsePayload>("/api/auth/login", body),
     onSuccess: (res) => {
-      if (res?.refreshToken && typeof window !== "undefined") {
-        try {
-          localStorage.setItem("pw_fallback_refresh", res.refreshToken);
-        } catch {}
+      if (res?.refreshToken) {
+        setFallbackRefreshToken(res.refreshToken);
       }
+      clearRestoreGuard();
       qc.setQueryData(["me"], res?.user);
       window.location.href = "/transactions";
     },
@@ -32,11 +37,10 @@ export function useRegister() {
     mutationFn: (body: RegisterRequest) =>
       apiClient.post<AuthResponsePayload>("/api/auth/register", body),
     onSuccess: (res) => {
-      if (res?.refreshToken && typeof window !== "undefined") {
-        try {
-          localStorage.setItem("pw_fallback_refresh", res.refreshToken);
-        } catch {}
+      if (res?.refreshToken) {
+        setFallbackRefreshToken(res.refreshToken);
       }
+      clearRestoreGuard();
       qc.setQueryData(["me"], res?.user);
       window.location.href = "/transactions";
     },
@@ -46,13 +50,13 @@ export function useRegister() {
 export function useLogout() {
   const queryClient = useQueryClient();
   return useMutation({
-    mutationFn: () => apiClient.post<unknown>("/api/auth/logout"),
+    mutationFn: () =>
+      apiClient.post<unknown>("/api/auth/logout", {
+        refreshToken: getFallbackRefreshToken() ?? undefined,
+      }),
     onSettled: () => {
-      if (typeof window !== "undefined") {
-        try {
-          localStorage.removeItem("pw_fallback_refresh");
-        } catch {}
-      }
+      clearFallbackRefreshToken();
+      clearRestoreGuard();
       queryClient.clear();
       window.location.href = "/login";
     },
