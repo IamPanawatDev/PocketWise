@@ -10,6 +10,13 @@ import { loginSchema, type LoginFormValues } from "@/schemas/auth.schema";
 import { useLogin } from "@/features/auth/hooks/useAuthMutations";
 import { useCurrentUser } from "@/features/auth/hooks/useCurrentUser";
 import { ApiError } from "@/lib/api-client";
+import {
+  clearRestoreGuard,
+  getFallbackRefreshToken,
+  isRecentRestoreLoop,
+  markRestoreAttempt,
+  refreshClientSession,
+} from "@/lib/auth-refresh";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { FormField } from "@/components/ui/form-field";
@@ -21,10 +28,12 @@ import { motion } from "motion/react";
 
 export function LoginForm() {
   const router = useRouter();
-  const { data: user, isSuccess } = useCurrentUser();
-  const login = useLogin();
+  const [restoreChecked, setRestoreChecked] = useState(false);
   const [isRestoring, setIsRestoring] = useState(false);
   const [restoreStatus, setRestoreStatus] = useState<string>("กำลังตรวจสอบข้อมูลการเข้าสู่ระบบ...");
+  // Defer useCurrentUser until fallback restore check completes so we never race two refreshes
+  const { data: user, isSuccess } = useCurrentUser(restoreChecked && !isRestoring);
+  const login = useLogin();
   const {
     register,
     handleSubmit,
@@ -43,110 +52,92 @@ export function LoginForm() {
     return "/transactions";
   };
 
+  // Redirect if an already-active cookie session is detected (when no fallback restore is running)
   useEffect(() => {
-    // If user already has an active session, go straight to target or /transactions
-    if (isSuccess && user) {
+    if (restoreChecked && !isRestoring && isSuccess && user) {
+      clearRestoreGuard();
       router.replace(getRedirectTarget());
-      return;
     }
+  }, [restoreChecked, isRestoring, isSuccess, user, router]);
 
-    // Check if there is a persistent fallback refresh token (e.g. iOS PWA restart)
+  // Run once on mount to silently restore iOS PWA session from persistent fallback refresh token
+  useEffect(() => {
     if (typeof window === "undefined") return;
-    const fallback = localStorage.getItem("pw_fallback_refresh");
-    if (!fallback) return;
 
-    // Prevent circular redirect bounce loop if user was already redirected from target
-    const params = new URLSearchParams(window.location.search);
-    const fromParam = params.get("from");
-    if (fromParam && sessionStorage.getItem("pw_restore_tried") === fromParam) {
-      try {
-        sessionStorage.removeItem("pw_restore_tried");
-        localStorage.removeItem("pw_fallback_refresh");
-      } catch {}
-      return;
-    }
-
-    try {
-      sessionStorage.setItem("pw_restore_tried", fromParam || "/transactions");
-    } catch {}
-
-    setIsRestoring(true);
     let isCancelled = false;
-    const maxRetries = 4;
+    let retryTimer: ReturnType<typeof setTimeout> | null = null;
+    const maxRetries = 3;
 
-    const attemptRestore = async (retryCount = 0) => {
+    const initTimer = setTimeout(() => {
       if (isCancelled) return;
-      try {
+      const fallback = getFallbackRefreshToken();
+      const target = getRedirectTarget();
+
+      if (!fallback || isRecentRestoreLoop(target)) {
+        if (isRecentRestoreLoop(target)) {
+          clearRestoreGuard();
+        }
+        setRestoreChecked(true);
+        return;
+      }
+
+      markRestoreAttempt(target);
+      setIsRestoring(true);
+      setRestoreChecked(true);
+
+      const attemptRestore = async (retryCount = 0) => {
+        if (isCancelled) return;
         setRestoreStatus(
           retryCount === 0
             ? "กำลังเชื่อมต่อเซิร์ฟเวอร์และกู้คืนเซสชัน..."
-            : `เซิร์ฟเวอร์กำลังเตรียมความพร้อม กำลังลองใหม่อีกครั้ง (${retryCount}/${maxRetries})...`
+            : `การเชื่อมต่อไม่เสถียร กำลังลองใหม่อีกครั้ง (${retryCount}/${maxRetries})...`,
         );
 
-        const res = await fetch("/api/auth/token?refresh=true", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          credentials: "include",
-          cache: "no-store",
-          body: JSON.stringify({ refreshToken: fallback }),
-        });
-
+        const result = await refreshClientSession({ forceRefresh: true });
         if (isCancelled) return;
 
-        if (!res.ok) {
-          // If server explicitly rejected credentials (expired or revoked)
-          if (res.status === 401 || res.status === 403) {
-            try {
-              localStorage.removeItem("pw_fallback_refresh");
-            } catch {}
-            setIsRestoring(false);
-            return;
-          }
-
-          // If Render is waking up (502/503/504/timeout), retry after delay
-          if (retryCount < maxRetries) {
-            setRestoreStatus("เซิร์ฟเวอร์กำลังเริ่มต้นทำงาน กำลังเชื่อมต่อใหม่ใน 3 วินาที...");
-            setTimeout(() => {
-              if (!isCancelled) {
-                attemptRestore(retryCount + 1);
-              }
-            }, 3000);
-            return;
-          }
-
-          throw new Error("Restore failed");
+        if (result.status === "ok") {
+          clearRestoreGuard();
+          setRestoreStatus("เข้าสู่ระบบสำเร็จ กำลังพาไปยังหน้ารายการ...");
+          window.location.replace(target);
+          return;
         }
 
-        const data = await res.json();
-        if (isCancelled) return;
-
-        if (data?.refreshToken) {
-          try {
-            localStorage.setItem("pw_fallback_refresh", data.refreshToken);
-          } catch {}
-        }
-        setRestoreStatus("เข้าสู่ระบบสำเร็จ กำลังพาไปยังหน้ารายการ...");
-        window.location.href = getRedirectTarget();
-      } catch {
-        if (!isCancelled) {
+        if (result.status === "unauthorized") {
+          clearRestoreGuard();
           setIsRestoring(false);
+          return;
         }
-      }
-    };
 
-    attemptRestore();
+        // Transient network / 503 error — retry without wiping localStorage token
+        if (retryCount < maxRetries) {
+          setRestoreStatus("ไม่สามารถติดต่อเซิร์ฟเวอร์ได้ชั่วคราว กำลังเชื่อมต่อใหม่ใน 2 วินาที...");
+          retryTimer = setTimeout(() => {
+            if (!isCancelled) {
+              void attemptRestore(retryCount + 1);
+            }
+          }, 2000);
+          return;
+        }
+
+        clearRestoreGuard();
+        setIsRestoring(false);
+      };
+
+      void attemptRestore();
+    }, 0);
 
     return () => {
       isCancelled = true;
+      clearTimeout(initTimer);
+      if (retryTimer) clearTimeout(retryTimer);
     };
-  }, [isSuccess, user, router]);
+  }, []);
 
   const onSubmit = (values: LoginFormValues) =>
     login.mutate(values, {
       onSuccess: () => {
-        try {
-          sessionStorage.removeItem("pw_restore_tried");
-        } catch {}
+        clearRestoreGuard();
         window.location.href = getRedirectTarget();
       },
     });

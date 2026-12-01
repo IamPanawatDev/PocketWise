@@ -247,7 +247,10 @@ export class AuthService {
   }
 
   /**
-   * Refresh access token using valid refresh token
+   * Refresh access token using valid refresh token.
+   * Includes a short grace window (30s) for recently rotated tokens ("ReplacedByNewToken")
+   * so concurrent requests across Vercel Serverless instances (e.g., iOS PWA resume)
+   * never invalidate each other's session.
    */
   public async refresh(
     refreshTokenStr: string,
@@ -255,20 +258,30 @@ export class AuthService {
     userAgent?: string | null,
   ): Promise<AuthResult> {
     const tokenHash = hashToken(refreshTokenStr);
+    const now = new Date();
+    const REFRESH_GRACE_WINDOW_MS = 30_000;
 
     const [storedToken] = await db
       .select()
       .from(userRefreshTokens)
-      .where(
-        and(
-          eq(userRefreshTokens.tokenHash, tokenHash),
-          isNull(userRefreshTokens.revokedAt),
-        ),
-      )
+      .where(eq(userRefreshTokens.tokenHash, tokenHash))
       .limit(1);
 
-    if (!storedToken || storedToken.expiresAt <= new Date()) {
+    if (!storedToken || storedToken.expiresAt <= now) {
       throw new UnauthorizedError("Refresh token ไม่ถูกต้องหรือหมดอายุ");
+    }
+
+    const isRevoked = storedToken.revokedAt !== null;
+    if (isRevoked) {
+      const revokedMsAgo = now.getTime() - storedToken.revokedAt!.getTime();
+      const withinRotationGraceWindow =
+        storedToken.reasonRevoked === "ReplacedByNewToken" &&
+        revokedMsAgo >= 0 &&
+        revokedMsAgo <= REFRESH_GRACE_WINDOW_MS;
+
+      if (!withinRotationGraceWindow) {
+        throw new UnauthorizedError("Refresh token ถูกยกเลิกหรือถูกใช้งานไปแล้ว");
+      }
     }
 
     const [user] = await db
@@ -292,23 +305,32 @@ export class AuthService {
     const { token: newRefreshToken, hash: newRefreshHash, expiresAt: refreshTokenExpiresAt } =
       generateRefreshToken();
 
-    // Mark previous token as replaced
-    await db
-      .update(userRefreshTokens)
-      .set({
-        revokedAt: new Date(),
-        revokedByIp: ipAddress ? ipAddress.slice(0, 50) : null,
-        replacedByTokenHash: newRefreshHash,
-        reasonRevoked: "ReplacedByNewToken",
-      })
-      .where(eq(userRefreshTokens.refreshTokenId, storedToken.refreshTokenId));
+    await db.transaction(async (tx) => {
+      // Mark previous token as replaced only if not already revoked (atomic against concurrent requests)
+      if (!isRevoked) {
+        await tx
+          .update(userRefreshTokens)
+          .set({
+            revokedAt: now,
+            revokedByIp: ipAddress ? ipAddress.slice(0, 50) : null,
+            replacedByTokenHash: newRefreshHash,
+            reasonRevoked: "ReplacedByNewToken",
+          })
+          .where(
+            and(
+              eq(userRefreshTokens.refreshTokenId, storedToken.refreshTokenId),
+              isNull(userRefreshTokens.revokedAt),
+            ),
+          );
+      }
 
-    await db.insert(userRefreshTokens).values({
-      userId: user.id,
-      tokenHash: newRefreshHash,
-      expiresAt: refreshTokenExpiresAt,
-      userAgent: userAgent ? userAgent.slice(0, 500) : null,
-      createdByIp: ipAddress ? ipAddress.slice(0, 50) : null,
+      await tx.insert(userRefreshTokens).values({
+        userId: user.id,
+        tokenHash: newRefreshHash,
+        expiresAt: refreshTokenExpiresAt,
+        userAgent: userAgent ? userAgent.slice(0, 500) : null,
+        createdByIp: ipAddress ? ipAddress.slice(0, 50) : null,
+      });
     });
 
     return {
@@ -378,17 +400,22 @@ export class AuthService {
   }
 
   /**
-   * Purge expired or revoked refresh tokens (called by cleanup cron)
+   * Purge expired or revoked refresh tokens (called by cleanup cron).
+   * Preserves tokens revoked within the last 5 minutes to avoid racing with the rotation grace window.
    */
   public async purgeExpiredRefreshTokens(nowUtc?: Date): Promise<number> {
     const now = nowUtc || new Date();
+    const revokedCutoff = new Date(now.getTime() - 5 * 60 * 1000);
     const deleted = await db
       .delete(userRefreshTokens)
       .where(
         or(
           lte(userRefreshTokens.expiresAt, now),
-          isNotNull(userRefreshTokens.revokedAt)
-        )
+          and(
+            isNotNull(userRefreshTokens.revokedAt),
+            lte(userRefreshTokens.revokedAt, revokedCutoff),
+          ),
+        ),
       )
       .returning({ id: userRefreshTokens.refreshTokenId });
 

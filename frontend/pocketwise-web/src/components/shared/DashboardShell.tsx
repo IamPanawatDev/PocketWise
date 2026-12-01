@@ -7,6 +7,8 @@ import { usePathname, useRouter } from "next/navigation";
 import { motion, AnimatePresence } from "motion/react";
 import { useLogout } from "@/features/auth/hooks/useAuthMutations";
 import { useCurrentUser } from "@/features/auth/hooks/useCurrentUser";
+import { ApiError } from "@/lib/api-client";
+import { clearRestoreGuard, refreshClientSession } from "@/lib/auth-refresh";
 import { useUserSettings } from "@/features/settings/hooks/useSettings";
 import { NotificationBell } from "@/features/notifications/components/NotificationBell";
 import { useSignalRNotifications } from "@/features/notifications/hooks/useSignalRNotifications";
@@ -239,7 +241,7 @@ export function DashboardShell({ children }: { children: React.ReactNode }) {
   const pathname = usePathname();
   const router = useRouter();
   const logout = useLogout();
-  const { data: user, isError } = useCurrentUser();
+  const { data: user, isError, error } = useCurrentUser();
   const { data: settings } = useUserSettings();
   useSignalRNotifications(Boolean(user));
   const [isCollapsed, setIsCollapsed] = useState(false);
@@ -350,10 +352,46 @@ export function DashboardShell({ children }: { children: React.ReactNode }) {
   const isAdmin = (user?.roles?.includes("Admin") || user?.roles?.includes("SuperAdmin")) ?? false;
 
   useEffect(() => {
-    if (isError) {
+    if (user) {
+      clearRestoreGuard();
+    }
+  }, [user]);
+
+  useEffect(() => {
+    // Only redirect to login on definitive 401 unauthorized; never kick out on transient network/503 drops
+    if (isError && error instanceof ApiError && error.status === 401) {
       router.push(`/login?from=${encodeURIComponent(pathname)}`);
     }
-  }, [isError, pathname, router]);
+  }, [isError, error, pathname, router]);
+
+  // Proactively keep iOS PWA session fresh when returning from background or bfcache
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    let lastCheckedAt = Date.now();
+    const RESUME_CHECK_INTERVAL_MS = 5 * 60 * 1000;
+
+    const handleVisibilityChange = () => {
+      if (document.visibilityState !== "visible") return;
+      const now = Date.now();
+      if (now - lastCheckedAt < RESUME_CHECK_INTERVAL_MS) return;
+      lastCheckedAt = now;
+      void refreshClientSession({ forceRefresh: false });
+    };
+
+    const handlePageShow = (event: PageTransitionEvent) => {
+      if (event.persisted) {
+        lastCheckedAt = Date.now();
+        void refreshClientSession({ forceRefresh: false });
+      }
+    };
+
+    document.addEventListener("visibilitychange", handleVisibilityChange);
+    window.addEventListener("pageshow", handlePageShow);
+    return () => {
+      document.removeEventListener("visibilitychange", handleVisibilityChange);
+      window.removeEventListener("pageshow", handlePageShow);
+    };
+  }, []);
 
   useEffect(() => {
     if (!isMobileOpen) return;
