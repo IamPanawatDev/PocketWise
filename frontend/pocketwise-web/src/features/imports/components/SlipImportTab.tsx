@@ -58,6 +58,8 @@ import { apiClient } from "@/lib/api-client";
 import { useTags } from "@/features/tags/hooks/useTags";
 import { useCategorySuggestion } from "@/features/categorization/hooks/useCategorization";
 import {
+  confirmSlipDirect,
+  invalidateAfterSlipConfirm,
   useConfirmSlip,
   useRejectSlip,
 } from "@/features/imports/hooks/useImports";
@@ -111,6 +113,10 @@ export function SlipImportTab() {
   const [isDragging, setIsDragging] = useState(false);
   const [isActionLoading, setIsActionLoading] = useState(false);
   const [isConfirmingAll, setIsConfirmingAll] = useState(false);
+  const [confirmAllProgress, setConfirmAllProgress] = useState<{
+    completed: number;
+    total: number;
+  } | null>(null);
   const [isRejectingCurrent, setIsRejectingCurrent] = useState(false);
   const [isClearingAll, setIsClearingAll] = useState(false);
   const [isReadingFiles, setIsReadingFiles] = useState(false);
@@ -765,7 +771,7 @@ export function SlipImportTab() {
     }
   };
 
-  // Confirm All Ready Slips
+  // Confirm All Ready Slips (controlled concurrency + live progress + instant UI clear)
   const handleConfirmAll = async () => {
     const readyItems = batchItems.filter(
       (it) => it.status === "ready" && it.slipData && parseFloat(it.amount) > 0
@@ -775,26 +781,37 @@ export function SlipImportTab() {
       return;
     }
 
+    const total = readyItems.length;
     setIsConfirmingAll(true);
-    let successCount = 0;
+    setConfirmAllProgress({ completed: 0, total });
+
+    const confirmedIds = new Set<string>();
     let failCount = 0;
+    let completedCount = 0;
+    let lastSavedBankAccountId: string | null = null;
+    const savedCategoryIds: number[] = [];
 
-    for (const item of readyItems) {
-      if (!item.slipData) continue;
-      const numAmount = parseFloat(item.amount);
-      let isoDate = new Date().toISOString();
-      if (item.transactionDate) {
-        try {
-          isoDate = thailandDateTimeInputToUtcIso(item.transactionDate);
-        } catch {
-          isoDate = new Date(item.transactionDate).toISOString();
+    // Run with controlled concurrency (3 at a time) without blocking on per-slip query refetches
+    const CONCURRENCY = 3;
+    let nextIdx = 0;
+
+    const worker = async () => {
+      while (nextIdx < readyItems.length) {
+        const item = readyItems[nextIdx++];
+        if (!item?.slipData) continue;
+
+        const numAmount = parseFloat(item.amount);
+        let isoDate = new Date().toISOString();
+        if (item.transactionDate) {
+          try {
+            isoDate = thailandDateTimeInputToUtcIso(item.transactionDate);
+          } catch {
+            isoDate = new Date(item.transactionDate).toISOString();
+          }
         }
-      }
 
-      try {
-        await confirmMutation.mutateAsync({
-          slipImportFileId: item.slipData.slipImportFileId,
-          body: {
+        try {
+          await confirmSlipDirect(item.slipData.slipImportFileId, {
             amount: numAmount,
             transactionDate: isoDate,
             description:
@@ -816,54 +833,81 @@ export function SlipImportTab() {
             payerName: item.slipData.payerName,
             transactionReference: item.slipData.transactionReference,
             tagIds: item.selectedTagIds,
-          },
-        });
-        successCount++;
-        setBatchItems((prev) =>
-          prev.map((it) => (it.id === item.id ? { ...it, status: "confirmed" } : it))
-        );
-      } catch {
-        failCount++;
-      }
-    }
+          });
 
-    setIsConfirmingAll(false);
-    if (successCount > 0) {
-      toast.dismiss(); // Immediately clear old duplicate and info alert banners
-      toast.success(`บันทึกสลิปสำเร็จทั้งหมด ${successCount} รายการ!`, {
-        action: {
-          label: "ดูรายงาน →",
-          onClick: () => router.push("/reports"),
-        },
-      });
-
-      // Revoke preview URLs of confirmed slips
-      readyItems.forEach((it) => {
-        if (it.previewUrl) {
-          try {
-            URL.revokeObjectURL(it.previewUrl);
-          } catch {}
+          confirmedIds.add(item.id);
+          if (item.bankAccountId && item.bankAccountId !== "none") {
+            lastSavedBankAccountId = item.bankAccountId;
+          }
+          if (item.categoryId && item.categoryId !== "none") {
+            savedCategoryIds.push(Number(item.categoryId));
+          }
+        } catch {
+          failCount++;
+        } finally {
+          completedCount++;
+          setConfirmAllProgress({ completed: completedCount, total });
         }
-      });
+      }
+    };
 
-      // Completely clear batch if all succeeded, or remove all confirmed items
-      setBatchItems((prev) => {
-        const remaining = prev.filter(
-          (it) => it.status !== "confirmed" && !readyItems.some((r) => r.id === it.id)
+    try {
+      const workerCount = Math.min(CONCURRENCY, readyItems.length);
+      await Promise.all(Array.from({ length: workerCount }, () => worker()));
+    } finally {
+      const successCount = confirmedIds.size;
+
+      // Immediately persist preferences & clear confirmed items from UI in the same render cycle
+      if (lastSavedBankAccountId) {
+        try {
+          localStorage.setItem("pocketwise_last_bank_account_id", lastSavedBankAccountId);
+        } catch {}
+      }
+      savedCategoryIds.forEach((catId) => recordCategoryUsage(catId));
+
+      if (successCount > 0) {
+        // Revoke preview URLs only for confirmed slips
+        readyItems.forEach((it) => {
+          if (confirmedIds.has(it.id) && it.previewUrl) {
+            try {
+              URL.revokeObjectURL(it.previewUrl);
+            } catch {}
+          }
+        });
+
+        const remainingCount = batchItems.filter(
+          (it) => it.status !== "confirmed" && !confirmedIds.has(it.id)
+        ).length;
+
+        setBatchItems((prev) =>
+          prev.filter((it) => it.status !== "confirmed" && !confirmedIds.has(it.id))
         );
-        if (remaining.length === 0) {
-          setCurrentIndex(0);
+        setCurrentIndex(0);
+        if (remainingCount === 0) {
           setIsLightboxOpen(false);
           if (fileInputRef.current) fileInputRef.current.value = "";
           if (appendFileInputRef.current) appendFileInputRef.current.value = "";
-        } else {
-          setCurrentIndex(0);
         }
-        return remaining;
-      });
-    }
-    if (failCount > 0) {
-      toast.error(`เกิดข้อผิดพลาดในการบันทึก ${failCount} รายการ`);
+      }
+
+      setIsConfirmingAll(false);
+      setConfirmAllProgress(null);
+
+      if (successCount > 0) {
+        toast.dismiss(); // Immediately clear old duplicate and info alert banners
+        toast.success(`บันทึกสลิปสำเร็จทั้งหมด ${successCount} รายการ!`, {
+          action: {
+            label: "ดูรายงาน →",
+            onClick: () => router.push("/reports"),
+          },
+        });
+        // Single non-blocking background cache invalidation for the entire batch
+        invalidateAfterSlipConfirm(queryClient);
+      }
+
+      if (failCount > 0) {
+        toast.error(`เกิดข้อผิดพลาดในการบันทึก ${failCount} รายการ`);
+      }
     }
   };
 
@@ -1189,16 +1233,20 @@ export function SlipImportTab() {
                 type="button"
                 size="sm"
                 onClick={handleConfirmAll}
-                disabled={isConfirmingAll}
-                className="min-h-[40px] gap-1.5 bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs active:scale-95 transition-all shadow-md cursor-pointer disabled:opacity-85 disabled:bg-emerald-600 disabled:text-white"
+                disabled={isConfirmingAll || isActionLoading}
+                className="min-h-[40px] gap-1.5 bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs active:scale-95 transition-all shadow-md shadow-emerald-600/25 ring-1 ring-emerald-400/30 cursor-pointer disabled:opacity-90 disabled:bg-emerald-600 disabled:text-white"
               >
                 {isConfirmingAll ? (
                   <Loader2 className="size-3.5 animate-spin text-white" />
                 ) : (
-                  <CheckCheck className="size-3.5 stroke-[2.5]" />
+                  <CheckCheck className="size-4 stroke-[2.5]" />
                 )}
                 <span>
-                  {isConfirmingAll ? "กำลังบันทึกทั้งหมด..." : `บันทึกทั้งหมด (${batchStats.ready} ใบ)`}
+                  {isConfirmingAll && confirmAllProgress
+                    ? `กำลังบันทึก ${confirmAllProgress.completed}/${confirmAllProgress.total} ใบ...`
+                    : isConfirmingAll
+                      ? "กำลังบันทึกทั้งหมด..."
+                      : `บันทึกทั้งหมด (${batchStats.ready} ใบ)`}
                 </span>
               </Button>
             )}
@@ -1855,12 +1903,52 @@ export function SlipImportTab() {
 
                   {/* 8. ACTION BUTTONS HIERARCHY (Mobile Streamlined Thumb-Zone Standard) */}
                   <div className="sticky bottom-0 bg-[var(--pw-surface)]/95 backdrop-blur-md pt-3 pb-1 -mx-4 px-4 sm:-mx-6 sm:px-6 border-t border-[var(--pw-hairline)]/80 mt-4 flex flex-col gap-2 z-10 sm:static sm:bg-transparent sm:backdrop-blur-none sm:p-0 sm:border-t sm:border-[var(--pw-hairline)]">
-                    {/* Primary Action Button (Order 1 on mobile, solid filled, min 44px) */}
+                    {/* HERO PRIMARY CTA when multiple slips are ready: Save All prominently on top */}
+                    {batchStats.ready > 1 && (
+                      <Button
+                        type="button"
+                        data-testid="confirm-all-slips-btn"
+                        className="relative overflow-hidden w-full min-h-[48px] gap-2 rounded-xl font-bold text-sm sm:text-base text-white bg-emerald-600 hover:bg-emerald-700 active:scale-[0.98] transition-all shadow-lg shadow-emerald-600/25 ring-1 ring-emerald-400/30 cursor-pointer disabled:opacity-90 disabled:bg-emerald-600 disabled:text-white"
+                        disabled={isConfirmingAll || isActionLoading}
+                        onClick={handleConfirmAll}
+                      >
+                        {isConfirmingAll && confirmAllProgress && confirmAllProgress.total > 0 && (
+                          <span
+                            aria-hidden="true"
+                            className="pointer-events-none absolute inset-y-0 left-0 bg-white/20 transition-all duration-200 ease-out"
+                            style={{
+                              width: `${Math.max(
+                                8,
+                                Math.round(
+                                  (confirmAllProgress.completed / confirmAllProgress.total) * 100
+                                )
+                              )}%`,
+                            }}
+                          />
+                        )}
+                        <span className="relative z-10 flex items-center justify-center gap-2">
+                          {isConfirmingAll ? (
+                            <Loader2 className="size-4 animate-spin text-white" />
+                          ) : (
+                            <CheckCheck className="size-5 stroke-[2.5]" />
+                          )}
+                          <span>
+                            {isConfirmingAll && confirmAllProgress
+                              ? `กำลังบันทึก ${confirmAllProgress.completed}/${confirmAllProgress.total} ใบ...`
+                              : isConfirmingAll
+                                ? "กำลังบันทึกทั้งหมด..."
+                                : `บันทึกทั้งหมด (${batchStats.ready} ใบ)`}
+                          </span>
+                        </span>
+                      </Button>
+                    )}
+
+                    {/* Single-Slip Action Button (Primary when <= 1 ready; Secondary subdued when > 1 ready) */}
                     {currentItem.status === "error" ? (
                       <Button
                         type="button"
                         className="w-full min-h-[44px] gap-2 font-bold bg-amber-600 hover:bg-amber-700 text-white active:scale-[0.98] transition-all shadow-md cursor-pointer disabled:opacity-85 disabled:bg-amber-600 disabled:text-white"
-                        disabled={isActionLoading}
+                        disabled={isActionLoading || isConfirmingAll}
                         onClick={() => handleRetryItem(currentItem.id)}
                       >
                         <RotateCcw className="size-4" />
@@ -1869,8 +1957,15 @@ export function SlipImportTab() {
                     ) : currentItem.status !== "confirmed" ? (
                       <Button
                         type="button"
-                        className="w-full min-h-[44px] gap-2 font-bold active:scale-[0.98] transition-all shadow-md cursor-pointer text-white bg-emerald-600 hover:bg-emerald-700 disabled:opacity-85 disabled:bg-emerald-600 disabled:text-white"
-                        disabled={isActionLoading}
+                        data-testid="confirm-single-slip-btn"
+                        variant={batchStats.ready > 1 && !isActionLoading ? "outline" : "default"}
+                        className={cn(
+                          "w-full gap-2 active:scale-[0.98] transition-all cursor-pointer",
+                          batchStats.ready > 1 && !isActionLoading
+                            ? "min-h-[40px] rounded-xl text-xs sm:text-sm font-semibold border-[var(--pw-hairline)] bg-[var(--pw-surface-indigo)]/50 hover:bg-[var(--pw-surface-indigo)] text-[var(--pw-ink)]/85 hover:text-[var(--pw-ink)] disabled:opacity-50"
+                            : "min-h-[44px] font-bold shadow-md text-white bg-emerald-600 hover:bg-emerald-700 disabled:opacity-85 disabled:bg-emerald-600 disabled:text-white"
+                        )}
+                        disabled={isActionLoading || isConfirmingAll}
                         onClick={handleConfirmCurrent}
                       >
                         {isActionLoading ? (
@@ -1880,10 +1975,10 @@ export function SlipImportTab() {
                           </>
                         ) : (
                           <>
-                            <Check className="size-4 stroke-[3]" />
+                            <Check className={cn("size-4", batchStats.ready > 1 ? "stroke-[2.5]" : "stroke-[3]")} />
                             <span>
                               {batchItems.length > 1
-                                ? "บันทึกสลิปนี้และไปใบถัดไป"
+                                ? "บันทึกเฉพาะสลิปนี้และไปใบถัดไป"
                                 : "ยืนยันและบันทึกรายการ"}
                             </span>
                           </>
@@ -1910,28 +2005,6 @@ export function SlipImportTab() {
                       </div>
                     )}
 
-                    {/* Batch Confirm All Button (Compact option when multiple ready) */}
-                    {batchStats.ready > 1 && (
-                      <Button
-                        type="button"
-                        size="sm"
-                        className="w-full h-9 gap-1.5 bg-emerald-600/15 hover:bg-emerald-600/25 text-emerald-600 dark:text-emerald-400 font-bold active:scale-[0.98] transition-transform cursor-pointer border border-emerald-500/30 rounded-xl text-xs disabled:opacity-85"
-                        disabled={isConfirmingAll}
-                        onClick={handleConfirmAll}
-                      >
-                        {isConfirmingAll ? (
-                          <Loader2 className="size-3.5 animate-spin text-emerald-500" />
-                        ) : (
-                          <CheckCheck className="size-3.5 stroke-[2.5]" />
-                        )}
-                        <span>
-                          {isConfirmingAll
-                            ? "กำลังบันทึกทั้งหมด..."
-                            : `บันทึกทุกสลิปพร้อมกัน (${batchStats.ready} ใบ)`}
-                        </span>
-                      </Button>
-                    )}
-
                     {/* Secondary Navigation & Cancel Actions (Horizontal single row on mobile) */}
                     <div className="flex items-center gap-2 pt-0.5">
                       {batchItems.length > 1 && (
@@ -1939,7 +2012,7 @@ export function SlipImportTab() {
                           type="button"
                           variant="ghost"
                           className="flex-1 min-h-[40px] gap-1.5 text-xs text-[var(--pw-ink)]/70 hover:text-[var(--pw-ink)] hover:bg-[var(--pw-surface-indigo)] cursor-pointer rounded-xl border border-[var(--pw-hairline)] disabled:opacity-50"
-                          disabled={isActionLoading || isRejectingCurrent}
+                          disabled={isActionLoading || isRejectingCurrent || isConfirmingAll}
                           onClick={handleSkipCurrent}
                         >
                           <SkipForward className="size-3.5" />
@@ -1957,7 +2030,7 @@ export function SlipImportTab() {
                             ? "bg-rose-600 hover:bg-rose-700 text-white font-bold shadow-md disabled:opacity-85 disabled:bg-rose-600 disabled:text-white"
                             : "text-[var(--pw-accent-red)] hover:bg-[var(--pw-accent-red)]/10 font-semibold"
                         )}
-                        disabled={isRejectingCurrent || isActionLoading}
+                        disabled={isRejectingCurrent || isActionLoading || isConfirmingAll}
                         onClick={handleRemoveOrRejectCurrent}
                       >
                         {isRejectingCurrent ? (

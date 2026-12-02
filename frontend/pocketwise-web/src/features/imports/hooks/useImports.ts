@@ -27,6 +27,29 @@ export function useUploadSlip() {
   });
 }
 
+export function confirmSlipDirect(
+  slipImportFileId: number,
+  body: ConfirmSlipRequest,
+) {
+  return apiClient.post<TransactionResponse>(
+    `/api/v1/imports/slips/${slipImportFileId}/confirm`,
+    body,
+  );
+}
+
+export function invalidateAfterSlipConfirm(qc: ReturnType<typeof useQueryClient>) {
+  // Fire-and-forget in background: marks all related caches stale immediately
+  // and refetches active queries without blocking UI clear / success toast.
+  void Promise.all([
+    qc.invalidateQueries({ queryKey: ["transactions"] }),
+    qc.invalidateQueries({ queryKey: ["budgets"] }),
+    qc.invalidateQueries({ queryKey: ["reports"] }),
+    qc.invalidateQueries({ queryKey: ["importJobs"] }),
+    qc.invalidateQueries({ queryKey: ["bankAccounts"] }),
+    qc.invalidateQueries({ queryKey: ["slip"] }),
+  ]);
+}
+
 export function useConfirmSlip() {
   const qc = useQueryClient();
   return useMutation({
@@ -36,20 +59,10 @@ export function useConfirmSlip() {
     }: {
       slipImportFileId: number;
       body: ConfirmSlipRequest;
-    }) =>
-      apiClient.post<TransactionResponse>(
-        `/api/v1/imports/slips/${slipImportFileId}/confirm`,
-        body,
-      ),
-    onSuccess: () =>
-      Promise.all([
-        qc.invalidateQueries({ queryKey: ["transactions"], refetchType: "all" }),
-        qc.invalidateQueries({ queryKey: ["budgets"], refetchType: "all" }),
-        qc.invalidateQueries({ queryKey: ["reports"], refetchType: "all" }),
-        qc.invalidateQueries({ queryKey: ["importJobs"] }),
-        qc.invalidateQueries({ queryKey: ["bankAccounts"] }),
-        qc.invalidateQueries({ queryKey: ["slip"] }),
-      ]),
+    }) => confirmSlipDirect(slipImportFileId, body),
+    onSuccess: () => {
+      invalidateAfterSlipConfirm(qc);
+    },
   });
 }
 
