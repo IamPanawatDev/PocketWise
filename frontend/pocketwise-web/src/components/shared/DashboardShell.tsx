@@ -20,6 +20,7 @@ import { ActiveAnnouncementsBanner } from "@/features/admin-operations/component
 import { Button } from "@/components/ui/button";
 import { BottomSheet } from "@/components/ui/bottom-sheet";
 import { TransactionForm } from "@/features/transactions/components/TransactionForm";
+import { QuickExpenseSnapForm } from "@/features/transactions/components/QuickExpenseSnapForm";
 import {
   Tooltip,
   TooltipContent,
@@ -250,6 +251,7 @@ export function DashboardShell({ children }: { children: React.ReactNode }) {
   const { data: unreadData } = useUnreadNotificationCount();
   const unreadCount = unreadData?.unreadCount ?? 0;
   const [isQuickAddOpen, setIsQuickAddOpen] = useState(false);
+  const [quickAddMode, setQuickAddMode] = useState<"manual" | "snap">("manual");
   const [isAdminHubOpen, setIsAdminHubOpen] = useState(false);
   const [isShortcutsModalOpen, setIsShortcutsModalOpen] = useState(false);
   const [deferredPrompt, setDeferredPrompt] = useState<(Event & { prompt: () => void; userChoice: Promise<{ outcome: string }> }) | null>(null);
@@ -1368,14 +1370,69 @@ export function DashboardShell({ children }: { children: React.ReactNode }) {
       {/* Global Quick Add Transaction BottomSheet */}
       <BottomSheet
         open={isQuickAddOpen}
-        onOpenChange={setIsQuickAddOpen}
+        onOpenChange={(open) => {
+          setIsQuickAddOpen(open);
+          if (!open) setQuickAddMode("manual");
+        }}
         title="บันทึกรายการด่วน"
-        description="บันทึกรายรับหรือรายจ่ายทันที"
+        description={
+          quickAddMode === "snap"
+            ? "พิมพ์หรือวางรายการค่าใช้จ่าย ระบบจะช่วยแยกและบันทึกให้อัตโนมัติ"
+            : "บันทึกรายรับหรือรายจ่ายทันที"
+        }
       >
-        <TransactionForm
-          key={isQuickAddOpen ? "quick-add-open" : "quick-add-closed"}
-          onClose={() => setIsQuickAddOpen(false)}
-        />
+        <div className="mb-4 grid grid-cols-2 gap-1 rounded-[var(--pw-rounded-sm)] border border-[var(--pw-hairline)] bg-[var(--pw-surface-indigo)]/60 p-1">
+          <button
+            type="button"
+            onClick={() => {
+              triggerHaptic("light");
+              setQuickAddMode("manual");
+            }}
+            className={cn(
+              "flex h-8.5 items-center justify-center gap-1.5 rounded-md text-xs font-semibold transition-all cursor-pointer",
+              quickAddMode === "manual"
+                ? "bg-[var(--pw-primary)] text-white shadow-xs"
+                : "text-[var(--pw-ink)]/70 hover:text-[var(--pw-ink)]",
+            )}
+          >
+            <Plus className="size-3.5" />
+            <span>กรอกปกติ</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              triggerHaptic("light");
+              setQuickAddMode("snap");
+            }}
+            className={cn(
+              "flex h-8.5 items-center justify-center gap-1.5 rounded-md text-xs font-semibold transition-all cursor-pointer",
+              quickAddMode === "snap"
+                ? "bg-[var(--pw-primary)] text-white shadow-xs"
+                : "text-[var(--pw-ink)]/70 hover:text-[var(--pw-ink)]",
+            )}
+          >
+            <Sparkles className="size-3.5" />
+            <span>พิมพ์จดด่วน</span>
+          </button>
+        </div>
+
+        {quickAddMode === "snap" ? (
+          <QuickExpenseSnapForm
+            key={isQuickAddOpen ? "quick-snap-open" : "quick-snap-closed"}
+            onClose={() => {
+              setIsQuickAddOpen(false);
+              setQuickAddMode("manual");
+            }}
+          />
+        ) : (
+          <TransactionForm
+            key={isQuickAddOpen ? "quick-add-open" : "quick-add-closed"}
+            onClose={() => {
+              setIsQuickAddOpen(false);
+              setQuickAddMode("manual");
+            }}
+          />
+        )}
       </BottomSheet>
       {/* Global Keyboard Shortcuts Cheat Sheet Dialog */}
       <BottomSheet

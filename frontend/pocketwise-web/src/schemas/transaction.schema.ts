@@ -19,3 +19,20 @@ export const transactionSchema = z.object({
 });
 
 export type TransactionFormValues = z.infer<typeof transactionSchema>;
+
+export const quickSnapSchema = z.object({
+  text: z
+    .string()
+    .trim()
+    .min(1, "กรุณากรอกหรือวางข้อความรายการค่าใช้จ่าย")
+    .max(2000, "ข้อความต้องมีความยาวไม่เกิน 2,000 ตัวอักษร"),
+  transactionDate: z
+    .string()
+    .min(1, "ต้องระบุวันที่รายการ")
+    .refine(
+      isThailandDateTimeInput,
+      "กรุณาระบุวันที่และเวลาเป็นปี ค.ศ. (หากใช้ปี พ.ศ. กรุณาแปลงเป็น ค.ศ.)",
+    ),
+});
+
+export type QuickSnapFormValues = z.infer<typeof quickSnapSchema>;

@@ -68,3 +68,14 @@ export interface TransactionPagedResult extends PagedResult<TransactionResponse>
   totalExpense: number;
   netBalance: number;
 }
+
+export interface QuickSnapRequest {
+  text: string;
+  transactionDate?: string;
+}
+
+export interface QuickSnapResponse {
+  createdCount: number;
+  totalAmount: number;
+  items: TransactionResponse[];
+}
