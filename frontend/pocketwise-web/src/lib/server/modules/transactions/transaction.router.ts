@@ -2,6 +2,7 @@ import { gatewayRegistry, GatewayContext } from "@/lib/server/gateway-registry";
 import { jsonSuccess, jsonError } from "@/lib/server/api-response";
 import { getAuthenticatedUser } from "@/lib/server/auth/current-user";
 import { TransactionService, TransactionFilter } from "./transaction.service";
+import { QuickSnapService } from "./quick-snap.service";
 
 async function parseBody<T>(ctx: GatewayContext): Promise<T> {
   if (typeof ctx.payload?.body === "string") {
@@ -129,5 +130,17 @@ export function registerTransactionRoutes(): void {
     const body = await parseBody<{ transactionIds?: number[] }>(ctx);
     const count = await TransactionService.bulkDelete(user.userId, body.transactionIds || []);
     return jsonSuccess(count);
+  });
+
+  // POST /api/v1/transactions/quick-snap
+  gatewayRegistry.register("POST", "transactions/quick-snap", async (ctx) => {
+    const user = await getAuthenticatedUser(ctx);
+    const body = await parseBody<{ text?: string; transactionDate?: string }>(ctx);
+    const result = await QuickSnapService.parseAndCreate(
+      user.userId,
+      body?.text,
+      body?.transactionDate,
+    );
+    return jsonSuccess(result, 201);
   });
 }

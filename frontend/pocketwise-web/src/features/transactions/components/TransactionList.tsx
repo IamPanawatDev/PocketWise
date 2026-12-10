@@ -46,6 +46,7 @@ import { PageHeader } from "@/components/shared/PageHeader";
 import { PaymentMethodBadge } from "@/components/shared/PaymentMethodBadge";
 import { TransactionCardsSkeleton } from "@/components/shared/Skeletons";
 import { TransactionForm } from "./TransactionForm";
+import { QuickExpenseSnapForm } from "./QuickExpenseSnapForm";
 import { formatDisplayDate, formatDisplayDateTime, getRecentMonthOptions } from "@/lib/date-utils";
 import { triggerHaptic } from "@/lib/haptic";
 import {
@@ -64,6 +65,7 @@ import {
   ReceiptText,
   Search,
   SlidersHorizontal,
+  Sparkles,
   Tag,
   Trash2,
   X,
@@ -161,6 +163,7 @@ export function TransactionList({
   const [sortDesc, setSortDesc] = useState(true);
 
   const [showForm, setShowForm] = useState(() => searchParams.get("action") === "new");
+  const [showQuickSnap, setShowQuickSnap] = useState(false);
   const [showFilterSheet, setShowFilterSheet] = useState(false);
   const [selectedTransaction, setSelectedTransaction] = useState<TransactionResponse | null>(null);
   const monthOptions = useMemo(() => getRecentMonthOptions(24, 1), []);
@@ -445,6 +448,17 @@ export function TransactionList({
               <RotateCw className={cn("size-3.5", isFetching && "animate-spin text-[var(--pw-primary)]")} />
               <span className="hidden md:inline">รีเฟรช</span>
             </Button>
+            <Button
+              variant="outline"
+              onClick={() => {
+                triggerHaptic("light");
+                setShowQuickSnap(true);
+              }}
+              className="border-[var(--pw-primary)]/40 bg-[var(--pw-primary)]/10 text-[var(--pw-primary)] hover:bg-[var(--pw-primary)]/20 cursor-pointer"
+            >
+              <Sparkles />
+              พิมพ์จดด่วน
+            </Button>
             <Button onClick={() => { setEditing(null); setShowForm(true); }}>
               <Plus />
               เพิ่มรายการ
@@ -473,6 +487,18 @@ export function TransactionList({
           </div>
         </div>
         <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={() => {
+              triggerHaptic("light");
+              setShowQuickSnap(true);
+            }}
+            className="inline-flex items-center gap-1 rounded-lg border border-[var(--pw-primary)]/35 bg-[var(--pw-primary)]/10 px-2 py-1 text-[11px] font-semibold text-[var(--pw-primary)] active:scale-95 transition-all cursor-pointer"
+            title="พิมพ์จดค่าใช้จ่าย"
+          >
+            <Sparkles className="size-3" />
+            <span>พิมพ์จด</span>
+          </button>
           <button
             type="button"
             disabled={isFetching}
@@ -515,6 +541,23 @@ export function TransactionList({
           key={editing?.transactionId ?? "new"}
           onClose={() => { setShowForm(false); setEditing(null); }}
           editing={editing ?? undefined}
+        />
+      </BottomSheet>
+
+      <BottomSheet
+        open={showQuickSnap}
+        onOpenChange={setShowQuickSnap}
+        title={
+          <span className="inline-flex items-center gap-2">
+            <Sparkles className="size-4 text-[var(--pw-primary)]" />
+            <span>พิมพ์จดค่าใช้จ่าย</span>
+          </span>
+        }
+        description="พิมพ์หรือวางรายการค่าใช้จ่าย ระบบจะช่วยแยกและบันทึกให้อัตโนมัติ"
+      >
+        <QuickExpenseSnapForm
+          key={showQuickSnap ? "snap-open" : "snap-closed"}
+          onClose={() => setShowQuickSnap(false)}
         />
       </BottomSheet>
 

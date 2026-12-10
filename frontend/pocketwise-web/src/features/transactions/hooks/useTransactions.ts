@@ -5,6 +5,8 @@ import { apiClient } from "@/lib/api-client";
 import type {
   BulkDeleteTransactionsRequest,
   CreateTransactionRequest,
+  QuickSnapRequest,
+  QuickSnapResponse,
   TransactionFilter,
   TransactionPagedResult,
   TransactionResponse,
@@ -96,6 +98,21 @@ export function useBulkDeleteTransactions() {
   return useMutation({
     mutationFn: (body: BulkDeleteTransactionsRequest) =>
       apiClient.post<number>("/api/v1/transactions/bulk-delete", body),
+    onSuccess: () => Promise.all([
+      qc.invalidateQueries({ queryKey: ["transactions"], refetchType: "all" }),
+      qc.invalidateQueries({ queryKey: ["budgets"], refetchType: "all" }),
+      qc.invalidateQueries({ queryKey: ["reports"], refetchType: "all" }),
+      qc.invalidateQueries({ queryKey: ["bank-accounts"] }),
+      qc.invalidateQueries({ queryKey: ["credit-cards"] }),
+    ]),
+  });
+}
+
+export function useQuickSnapTransactions() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (body: QuickSnapRequest) =>
+      apiClient.post<QuickSnapResponse>("/api/v1/transactions/quick-snap", body),
     onSuccess: () => Promise.all([
       qc.invalidateQueries({ queryKey: ["transactions"], refetchType: "all" }),
       qc.invalidateQueries({ queryKey: ["budgets"], refetchType: "all" }),
